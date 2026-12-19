@@ -1,0 +1,9 @@
+# 化學雲／GHS 查詢工具（Python 3.10 以上）
+requests>=2.31
+pillow>=10.0
+pdfplumber>=0.11
+pypdfium2>=4.0
+pyproj>=3.6
+ddddocr>=1.5            # GHS 驗證碼辨識（會一起裝 onnxruntime、opencv-python-headless、numpy）
+opencc-python-reimplemented>=0.1.7   # 簡體字轉繁體（可不裝）
+tzdata; sys_platform == "win32"

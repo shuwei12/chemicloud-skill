@@ -1,0 +1,5 @@
+name: chemicloud
+title: 化學雲／GHS 查詢
+description: 查環境部化學雲與職安署 GHS：化學物質（名稱/CAS/UN、毒化物、SDS、應變卡）、地區廠商運作物質、廠商存放化學品與運作量、地址找附近廠商、廠商快報整合應變摘要。使用者提到化學雲、CAS、UN 號、毒化物、SDS、應變卡、工廠存放化學品、廠商快報、化災應變時使用。
+category: Work and knowledge
+include_in_prompt: true

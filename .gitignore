@@ -1,0 +1,9 @@
+# 帳密、設定、session 絕不進版控
+*_cred.json
+chemicloud_cred*.json
+ghs_cred*.json
+config.json
+*session*.json
+*.tmp
+__pycache__/
+*.pyc
