@@ -20,6 +20,7 @@ report_integrate.py
 import io
 import json
 import logging
+import os
 import re
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -28,6 +29,7 @@ try:
     import ai_json
 except ImportError:          # 匯出版：沒有內建 AI，擷取／統整交給呼叫的 AI 代理（prepare → lookup → finish）
     ai_json = None
+import chemicloud_config as cfg
 import ghs_client
 from ghs_client import nfkc, split_cas, normalize_un, cas_ok
 
@@ -394,6 +396,10 @@ def sds_points(secs: Dict[int, str]) -> dict:
 def lookup_ghs(chems: List[dict], on_progress: Optional[Callable[[str], None]] = None) -> List[dict]:
     g = ghs_client.get_client()
     login_err = None
+    try:
+        cfg.load_cred("ghs")
+    except cfg.CredError as e:
+        login_err = str(e)
     out = []
     for i, c in enumerate(chems[:MAX_SUBSTANCES], 1):
         if on_progress:
@@ -432,6 +438,12 @@ def chemicloud_sds_fallback(ghs: List[dict], on_progress: Optional[Callable[[str
     import chemicloud_match as cm
     todo = [r for r in ghs if not r.get("sds_pdf")]
     if not todo:
+        return
+    try:
+        cfg.load_cred("chemicloud")
+    except cfg.CredError:
+        if on_progress:
+            on_progress(f"缺 SDS {len(todo)} 項；沒有化學雲帳密，略過化學雲 SDS 備援")
         return
     if on_progress:
         on_progress(f"GHS 缺 {len(todo)} 項，改查化學雲 SDS")
@@ -489,6 +501,114 @@ def chemicloud_sds_fallback(ghs: List[dict], on_progress: Optional[Callable[[str
 
     with ThreadPoolExecutor(3) as ex:
         list(ex.map(one, todo))
+
+
+# ============== 自備 SDS（代理用瀏覽器下載、放進資料夾的 PDF） ==============
+LOCAL_SDS = "自備"
+_CAS_RE = re.compile(r"(?<![\d-])\d{2,7}-\d{2}-\d(?![\d-])")
+
+
+def _cas_set(text: str) -> set:
+    return {x for x in _CAS_RE.findall(nfkc(text or "")) if cas_ok(x)}
+
+
+def load_local_sds(sds_dir: Optional[str]) -> List[dict]:
+    """讀資料夾裡的 SDS PDF：[{file, pdf, secs, stem, cas, cas3}]；不是 PDF／看不出 SDS 段落的標 bad。"""
+    out = []
+    if not sds_dir or not os.path.isdir(sds_dir):
+        return out
+    for fn in sorted(os.listdir(sds_dir)):
+        if not fn.lower().endswith(".pdf"):
+            continue
+        try:
+            with open(os.path.join(sds_dir, fn), "rb") as f:
+                pdf = f.read()
+        except OSError:
+            continue
+        if pdf[:4] != b"%PDF":
+            out.append({"file": fn, "bad": "不是 PDF"})
+            continue
+        try:
+            secs = ghs_client.sds_sections(pdf)
+        except Exception:
+            secs = {}
+        if len(secs) < 8:
+            out.append({"file": fn, "bad": "看不出 SDS 的段落（可能是掃描圖檔或不是 SDS）"})
+            continue
+        out.append({"file": fn, "pdf": pdf, "secs": secs, "stem": nfkc(os.path.splitext(fn)[0]).upper(),
+                    "cas": _cas_set("\n".join(secs.values())), "cas3": _cas_set(secs.get(3, ""))})
+    return out
+
+
+def _chem_cas(r: dict) -> set:
+    keys = {x for x in split_cas(r["chem"].get("cas", "")) if cas_ok(x)}
+    if r.get("info") and cas_ok(r["info"].get("cas") or ""):
+        keys.add(r["info"]["cas"])
+    return keys
+
+
+def apply_local_sds(ghs: List[dict], local: List[dict], say=None) -> List[str]:
+    """還沒有 SDS 的物質，用自備 SDS 補上。比對順序：檔名有代號（A-01）→ 檔名有 CAS →
+    SDS 第 3 節成分的 CAS → SDS 全文的 CAS。回傳要列進資料疑義的訊息。"""
+    issues = [f"自備 SDS「{x['file']}」{x['bad']}，沒用上" for x in local if x.get("bad")]
+    good = [x for x in local if not x.get("bad")]
+    if not good:
+        return issues
+    used = set()
+
+    def pick(r):
+        code = nfkc(r["chem"].get("code") or "").strip().upper()
+        if code:
+            pat = re.compile(r"(?<![A-Z0-9])" + re.escape(code) + r"(?![0-9A-Z])")
+            for x in good:
+                if pat.search(x["stem"]):
+                    return x, "檔名代號"
+        keys = _chem_cas(r)
+        if keys:
+            for x in good:
+                if keys & _cas_set(x["stem"]):
+                    return x, "檔名 CAS"
+            for field, how in (("cas3", "SDS 成分 CAS"), ("cas", "SDS 內文 CAS")):
+                for x in good:
+                    if keys & x[field]:
+                        return x, how
+        return None, ""
+
+    n = 0
+    for r in ghs:
+        if r.get("sds_pdf"):
+            continue
+        x, how = pick(r)
+        if not x:
+            continue
+        secs = x["secs"]
+        r.update(sds_pdf=x["pdf"], facts=sds_facts(secs), points=sds_points(secs),
+                 brief=ghs_client.sds_brief(secs, limit=900), sds_source=LOCAL_SDS, sds_file=x["file"],
+                 sds_match=how)
+        if not r.get("info"):
+            c = r["chem"]
+            r["info"] = {"name": c.get("name"), "cas": next(iter(_chem_cas(r) & x["cas"]), ""),
+                         "un": normalize_un(c.get("un", "")), "guide": "", "icons": []}
+        used.add(x["file"])
+        n += 1
+    if say and n:
+        say(f"自備 SDS 用上 {n} 項")
+    issues += [f"自備 SDS「{x['file']}」對不到任何物質（檔名用代號如 A-01.pdf，或 SDS 內要有該物質的 CAS）"
+               for x in good if x["file"] not in used]
+    return issues
+
+
+def missing_sds(ghs: List[dict]) -> List[dict]:
+    """還沒有 SDS 的物質，給代理去下載：[{code, name, cas, un, ghs_url}]"""
+    out = []
+    for r in ghs:
+        if r.get("sds_pdf"):
+            continue
+        c, info = r["chem"], r.get("info") or {}
+        out.append({"code": c.get("code") or "", "name": c.get("name") or "",
+                    "cas": info.get("cas") or c.get("cas") or "", "un": info.get("un") or c.get("un") or "",
+                    "ghs_url": info.get("url") or "" if r.get("found") else ""})
+    return out
 
 
 # ============== AI 統整 ==============
@@ -574,8 +694,8 @@ def _say_fn(on_progress):
     return say
 
 
-def lookup_all(ex: dict, pages: List[dict], say) -> Tuple[List[dict], List[str]]:
-    """擷取結果 → 程式檢查 → 每個物質查 GHS（＋化學雲 SDS 備援）。回傳 (ghs, issues)。"""
+def lookup_all(ex: dict, pages: List[dict], say, sds_dir: Optional[str] = None) -> Tuple[List[dict], List[str]]:
+    """擷取結果 → 程式檢查 → 每個物質查 GHS（＋自備 SDS、化學雲 SDS 備援）。回傳 (ghs, issues)。"""
     issues = check_extraction(ex, pages)
     chems = [c for c in ex.get("chemicals", []) if (c.get("name") or c.get("cas"))]
     for c in chems:
@@ -583,6 +703,8 @@ def lookup_all(ex: dict, pages: List[dict], say) -> Tuple[List[dict], List[str]]
     if len(chems) > MAX_SUBSTANCES:
         issues.append(f"物質超過 {MAX_SUBSTANCES} 項，只查前 {MAX_SUBSTANCES} 項")
     ghs = lookup_ghs(chems, say)
+    if sds_dir:
+        issues += apply_local_sds(ghs, load_local_sds(sds_dir), say)
     try:
         chemicloud_sds_fallback(ghs, say)
     except Exception as e:
@@ -598,9 +720,9 @@ def lookup_all(ex: dict, pages: List[dict], say) -> Tuple[List[dict], List[str]]
             elif "SDS" not in n:
                 issues.append(f"{label}：{n}")
     if net_fail:
-        covered = sum(1 for r in ghs if r.get("net_fail") and r.get("sds_source") == "化學雲")
+        covered = sum(1 for r in ghs if r.get("net_fail") and r.get("sds_source") in ("化學雲", LOCAL_SDS))
         issues.append(f"GHS 網站連線失敗，{len(net_fail)} 項未查"
-                      + (f"（其中 {covered} 項已改用化學雲 SDS）" if covered else "")
+                      + (f"（其中 {covered} 項已改用化學雲或自備 SDS）" if covered else "")
                       + "，不代表 GHS 沒資料，稍後重跑可補：" + "、".join(net_fail))
     return ghs, issues
 
@@ -695,13 +817,14 @@ def prepare(pdf_bytes: bytes) -> dict:
 
 
 def lookup_from_extraction(pdf_bytes: bytes, ex_raw: dict,
-                           on_progress: Optional[Callable[[str], None]] = None) -> dict:
+                           on_progress: Optional[Callable[[str], None]] = None,
+                           sds_dir: Optional[str] = None) -> dict:
     """步驟 3：代理寫的 extraction.json → 程式檢查、GHS／化學雲 SDS。summary 先放程式草稿。"""
     say = _say_fn(on_progress)
     t0 = time.time()
     ex = _fill(ex_raw, EXTRACT_SCHEMA)
     pages = read_pdf(pdf_bytes)
-    ghs, issues = lookup_all(ex, pages, say)
+    ghs, issues = lookup_all(ex, pages, say, sds_dir)
     summary = summary_fallback(ghs, issues)
     summary["key_points"] = ["（草稿：尚未統整，以下為 SDS 原文欄位擷取）"]
     meta = {"extract": {"via": "AI 代理"}, "summary": {"via": "SDS 原文（草稿）"},
@@ -730,6 +853,9 @@ def _short(s: str, n: int) -> str:
 
 
 def _src_line(r: dict) -> str:
+    if r.get("sds_source") == LOCAL_SDS:
+        return (" ℹ️ GHS " + ("連線失敗" if r.get("net_fail") else "查無") + "，" if not r.get("found") else " ℹ️ ") \
+            + f"SDS 用自備檔（{_short(r.get('sds_file') or '', 40)}）"
     if r.get("sds_source") == "化學雲":
         return " ℹ️ GHS " + ("連線失敗" if r.get("net_fail") else "查無") + "，改用化學雲 SDS（環境部）"
     return " ❓ GHS 未查到（網站連線失敗）" if r.get("net_fail") else " ❓ GHS 查無，請向廠商索取 SDS"
@@ -777,7 +903,7 @@ def summary_text(res: dict) -> str:
                                       f"指南{info['guide']}" if info.get("guide") not in (None, "", "－", "-") else "")
                          if x)
         L.append(head + (f" {extra}" if extra else ""))
-        if r and (not r.get("found") or r.get("sds_source") == "化學雲"):
+        if r and (not r.get("found") or r.get("sds_source") in ("化學雲", LOCAL_SDS)):
             L.append(_src_line(r))
         for label, key in (("危害", "hazards"), ("滅火", "extinguish"), ("避免", "avoid"),
                            ("防護", "ppe"), ("洩漏", "spill"), ("急救", "first_aid")):
@@ -853,7 +979,8 @@ def sds_cards(res: dict, icon_loader=None) -> List[dict]:
         qty = "；".join(f"{x['chem'].get('code', '')} {x['chem'].get('quantity', '')}".strip()
                        for x in rs if x["chem"].get("quantity")) if len(rs) > 1 else ch.get("quantity", "")
         loc = "；".join(dict.fromkeys(x["chem"].get("location", "") for x in rs if x["chem"].get("location")))
-        src = (sds_source_label(r0.get("sds_type")) if r0.get("sds_source") == "化學雲" else "職安署 GHS SDS")
+        src = (sds_source_label(r0.get("sds_type")) if r0.get("sds_source") == "化學雲"
+               else "自備 SDS" if r0.get("sds_source") == LOCAL_SDS else "職安署 GHS SDS")
         guide = info.get("guide") if info.get("guide") not in ("－", "-") else ""
         pt = r0.get("points") or sds_points(ghs_client.sds_sections(r0["sds_pdf"]))
         png = card.sds_card(pt, {"name": name, "en": info.get("en", ""), "cas": info.get("cas", ""),

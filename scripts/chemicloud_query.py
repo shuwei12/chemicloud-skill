@@ -18,6 +18,7 @@ Claude Code skill「chemicloud」用這支；Telegram bot 用同一套模組（c
   沒有內建 AI（由呼叫的 AI 代理自己擷取／統整）時分三步：
     integrate-prepare <快報.pdf|廠商名|PK> --out-dir 目錄   → 各頁圖片＋文字層＋EXTRACT.md；代理寫 extraction.json
     integrate-lookup --out-dir 目錄                          → GHS／化學雲 SDS、重點卡、配置圖、facts.json＋SUMMARIZE.md；代理寫 summary.json
+      （沒有帳密時：把自己下載的 SDS PDF 放進 目錄/sds/，檔名用代號如 A-01.pdf，再跑一次 integrate-lookup）
     integrate-finish --out-dir 目錄 [--via 名稱]             → summary.md＋總表.png
   ghs   <CAS|UN|名稱> [--sds 檔.pdf]   職安署 GHS 查物質
   setup [--tag 名稱] < key=value     建帳密／設定檔（~/.config/chemicloud，600）；值從標準輸入或環境變數來
@@ -320,6 +321,7 @@ def cmd_integrate_prepare(args, c):
     pdf = _report_input(args, c)
     d = args.out_dir
     os.makedirs(os.path.join(d, "pages"), exist_ok=True)
+    os.makedirs(os.path.join(d, "sds"), exist_ok=True)       # 自備 SDS 放這裡（integrate-lookup 會讀）
     _write(os.path.join(d, "report.pdf"), pdf)
     pr = ri.prepare(pdf)
     texts = []
@@ -356,7 +358,9 @@ def cmd_integrate_lookup(args, c):
     with open(os.path.join(d, "report.pdf"), "rb") as f:
         pdf = f.read()
     ex = _need(d, "extraction.json", "先照 EXTRACT.md 寫出 extraction.json")
-    res = ri.lookup_from_extraction(pdf, ex, on_progress=_progress)
+    sds_dir = os.path.join(d, "sds")
+    os.makedirs(sds_dir, exist_ok=True)
+    res = ri.lookup_from_extraction(pdf, ex, on_progress=_progress, sds_dir=sds_dir)
     with open(os.path.join(d, "facts.json"), "w", encoding="utf-8") as f:
         json.dump(ri._payload(res["extraction"], res["ghs"], res["issues"]), f, ensure_ascii=False, indent=1)
     _write(os.path.join(d, "SUMMARIZE.md"), ri.summary_instructions())
@@ -364,12 +368,28 @@ def cmd_integrate_lookup(args, c):
     _dump_state(d, res)
     n_found = sum(1 for r in res["ghs"] if r.get("found"))
     n_sds = sum(1 for r in res["ghs"] if r.get("sds_pdf"))
-    L = [f"物質 {len(res['ghs'])} 項：GHS 查到 {n_found}、有 SDS {n_sds}"]
-    L += [f"⚠️ {x}" for x in res["issues"][:10]]
+    n_local = sum(1 for r in res["ghs"] if r.get("sds_source") == ri.LOCAL_SDS)
+    miss = ri.missing_sds(res["ghs"])
+    need_p = os.path.join(d, "需要的SDS.txt")
+    if miss:
+        rows = ["還沒有 SDS 的物質。用瀏覽器下載 SDS PDF，存進 " + sds_dir + "/，"
+                "檔名用代號（例如 A-01.pdf；同一份給多個代號可用 A-05_E-01.pdf），再跑一次 integrate-lookup。",
+                "GHS 有這個物質的，網址就是 GHS 的物質頁（登入後按「下載 SDS」）；GHS 查無的，請向廠商索取。", ""]
+        rows += [f"{m['code'] or '-'}\t{m['name']}\tCAS {m['cas'] or '-'}\tUN {m['un'] or '-'}\t"
+                 f"{m['ghs_url'] or 'GHS 查無'}" for m in miss]
+        files.append(_write(need_p, "\n".join(rows) + "\n"))
+    elif os.path.exists(need_p):
+        os.remove(need_p)
+    L = [f"物質 {len(res['ghs'])} 項：GHS 查到 {n_found}、有 SDS {n_sds}"
+         + (f"（其中自備 {n_local}）" if n_local else "")]
+    L += [f"⚠️ {x}" for x in res["issues"][:12]]
+    if miss:
+        L.append(f"📄 還缺 SDS {len(miss)} 項：" + "、".join(f"{m['code']} {m['name']}".strip() for m in miss[:15])
+                 + f"｜清單與 GHS 網址見 {need_p}；下載後放進 {sds_dir}/ 再跑一次 integrate-lookup（可略過）")
     L += ["輸出檔案："] + [f"  {x}" for x in files]
     L.append(f"→ 下一步：照 {d}/SUMMARIZE.md 讀 facts.json，寫出 {d}/summary.json，"
              f"再執行 integrate-finish --out-dir {d}")
-    out(args, {"files": files, "issues": res["issues"], "next": "summary.json"}, L)
+    out(args, {"files": files, "issues": res["issues"], "missing_sds": miss, "next": "summary.json"}, L)
 
 
 def cmd_integrate_finish(args, c):
